@@ -156,7 +156,7 @@ class LevelDBBenchmark(BenchmarkFramework):
     def generate_configs(self, configs: List[Dict]) -> List[Dict]:
         configs = add_config_option("enable_mmap", [False], configs)
         configs = add_config_option("runtime_seconds", [240], configs)
-        configs = add_config_option("warmup_runtime_seconds", [240], configs)
+        configs = add_config_option("warmup_runtime_seconds", [45], configs)
         configs = add_config_option(
             "benchmark", parse_strings_string(self.args.benchmark), configs
         )
@@ -165,7 +165,7 @@ class LevelDBBenchmark(BenchmarkFramework):
         )
         configs = add_config_option(
             # "cgroup_name", [DEFAULT_BASELINE_CGROUP], configs
-            "cgroup_name", [DEFAULT_CACHE_EXT_CGROUP], configs
+            "cgroup_name", [DEFAULT_BASELINE_CGROUP, DEFAULT_CACHE_EXT_CGROUP], configs
         )
         # For baseline cgroup only, add fadvise options
         fadvise_hints = parse_strings_string(self.args.fadvise_hints)
@@ -176,10 +176,14 @@ class LevelDBBenchmark(BenchmarkFramework):
                     new_config = config.copy()
                     new_config["fadvise"] = fadvise
                     new_configs.append(new_config)
+            elif config["cgroup_name"] == DEFAULT_CACHE_EXT_CGROUP:
+                policy_loader_name = os.path.basename(self.cache_ext_policy.loader_path)
+                config["policy_loader"] = policy_loader_name
+                new_configs.append(config)
             else:
                 new_configs.append(config)
         configs = new_configs
-        configs = add_config_option("iteration", list(range(1, 10)), configs)
+        configs = add_config_option("iteration", list(range(1, 4)), configs)
         return configs
 
     def benchmark_prepare(self, config):
@@ -189,7 +193,12 @@ class LevelDBBenchmark(BenchmarkFramework):
         disable_smt()
         if config["cgroup_name"] == DEFAULT_CACHE_EXT_CGROUP:
             recreate_cache_ext_cgroup(limit_in_bytes=config["cgroup_size"])
-            self.cache_ext_policy.start()
+
+            policy_loader_name = os.path.basename(self.cache_ext_policy.loader_path)
+            if policy_loader_name == "cache_ext_s3fifo.out":
+                self.cache_ext_policy.start(cgroup_size=config["cgroup_size"])
+            else:
+                self.cache_ext_policy.start()
         else:
             recreate_baseline_cgroup(limit_in_bytes=config["cgroup_size"])
 
