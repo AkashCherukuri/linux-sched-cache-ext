@@ -3573,12 +3573,12 @@ static int bpf_scx_check_member(const struct btf_type *t,
 	return 0;
 }
 
-static int bpf_scx_reg(void *kdata)
+static int bpf_scx_reg(void *kdata, void *link)
 {
 	return scx_ops_enable(kdata);
 }
 
-static void bpf_scx_unreg(void *kdata)
+static void bpf_scx_unreg(void *kdata, void *link)
 {
 	scx_ops_disable(SCX_EXIT_UNREG);
 	kthread_flush_work(&scx_ops_disable_work);

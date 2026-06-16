@@ -478,8 +478,10 @@ int __bpf_cache_ext_list_sample(struct mem_cgroup *memcg, u64 list,
 	}
 	write_lock(&registry->lock);
 
-	// Optimization: Snip the front of the list and select the pages without
-	// holding the lock.
+	// Snip the front of the list into sample_folios_arr. The registry lock is
+	// intentionally held across snip + scoring + putback (do NOT drop it here):
+	// dropping it raced valid_folios_del()/__filemap_remove_folio() freeing a
+	// node still referenced by sample_folios_arr -> use-after-free / LIST_POISON.
 	for (int i = 0; i < num_folios_to_sample; i++) {
 		if (list_empty(&list_ptr->head)) {
 			pr_warn("cache_ext: ran out of folios to sample\n");
@@ -496,8 +498,6 @@ int __bpf_cache_ext_list_sample(struct mem_cgroup *memcg, u64 list,
 		// }
 		list_del_init(&node->node);
 	}
-
-	write_unlock(&registry->lock);
 
 	// 1. For every n elements, evict the one with the min score
 	ctx->nr_folios_to_evict = 0;
@@ -528,8 +528,7 @@ int __bpf_cache_ext_list_sample(struct mem_cgroup *memcg, u64 list,
 		ctx->nr_folios_to_evict++;
 	}
 
-	// 2. Put everything to the back of the list.
-	write_lock(&registry->lock);
+	// 2. Put everything to the back of the list (lock still held from above).
 	__putback_list_nodes(list_ptr, sample_folios_arr, sample_folios_size);
 	write_unlock(&registry->lock);
 
