@@ -48,6 +48,8 @@ struct cache_ext_list_node *cache_ext_list_node_alloc(struct folio *folio)
 	}
 	INIT_LIST_HEAD(&node->node);
 	node->folio = folio;
+	node->isolated = false;
+	node->dead = false;
 	return node;
 }
 
@@ -74,9 +76,9 @@ int __cache_ext_list_add_impl(struct cache_ext_list *list, struct folio *folio,
 	// Get the global list lock
 	cache_ext_ds_registry_write_lock(folio);
 
-	// Is this node already in a list?
+	// Is this node already in a list, or held isolated by a sampler?
 	struct cache_ext_list_node *node = valid_folio->cache_ext_node;
-	if (!list_empty(&node->node)) {
+	if (node->isolated || !list_empty(&node->node)) {
 		cache_ext_ds_registry_write_unlock(folio);
 		spin_unlock(bucket_lock);
 		return -1;
@@ -116,6 +118,13 @@ int cache_ext_list_move(struct cache_ext_list *list, struct folio *folio,
 
 	// Get the global list lock
 	cache_ext_ds_registry_write_lock(folio);
+
+	// Don't touch a node a sampler currently holds isolated off-list.
+	if (valid_folio->cache_ext_node->isolated) {
+		cache_ext_ds_registry_write_unlock(folio);
+		spin_unlock(bucket_lock);
+		return -1;
+	}
 
 	// Add the node to the new list
 	if (tail)
@@ -439,18 +448,19 @@ __bpf_kfunc int bpf_cache_ext_list_iterate_extended(
 #define MAX_SAMPLE_FOLIOS 2048
 DEFINE_PER_CPU(struct cache_ext_list_node *, sample_folios[MAX_SAMPLE_FOLIOS]);
 
+// Called under registry->lock. Releases each node's "isolated" ownership: a
+// node whose folio was removed while isolated was handed to us (->dead) and is
+// freed here; every other node is returned to the list.
 void __putback_list_nodes(struct cache_ext_list *list, struct cache_ext_list_node** sample_folios_arr, int size)
 {
 	for (int i = 0; i < size; i++) {
-		// HACK: Check if either left or right pointer is poisoned
-		if (sample_folios_arr[i]->node.next == LIST_POISON1 ||
-			sample_folios_arr[i]->node.next == LIST_POISON2 ||
-			sample_folios_arr[i]->node.prev == LIST_POISON1 ||
-			sample_folios_arr[i]->node.prev == LIST_POISON2) {
-			pr_warn("cache_ext: folio removed from page cache while isolated by sampling\n");
+		struct cache_ext_list_node *node = sample_folios_arr[i];
+		node->isolated = false;
+		if (node->dead) {
+			cache_ext_list_node_free(node);
 			continue;
 		}
-		list_add_tail(&sample_folios_arr[i]->node, &list->head);
+		list_add_tail(&node->node, &list->head);
 	}
 }
 
@@ -478,10 +488,12 @@ int __bpf_cache_ext_list_sample(struct mem_cgroup *memcg, u64 list,
 	}
 	write_lock(&registry->lock);
 
-	// Snip the front of the list into sample_folios_arr. The registry lock is
-	// intentionally held across snip + scoring + putback (do NOT drop it here):
-	// dropping it raced valid_folios_del()/__filemap_remove_folio() freeing a
-	// node still referenced by sample_folios_arr -> use-after-free / LIST_POISON.
+	// Snip the front of the list into the per-CPU array and mark each node
+	// "isolated" (under the lock) so concurrent list ops (folio add/move and
+	// valid_folios_del) leave it alone. We then drop the lock and score WITHOUT
+	// it held: scoring stays lock-free (no lock-hold chokepoint -> no lockup),
+	// while the isolated flag prevents the cross-CPU double-add / use-after-free
+	// that DEBUG_LIST caught on the lock-free-but-unguarded version.
 	for (int i = 0; i < num_folios_to_sample; i++) {
 		if (list_empty(&list_ptr->head)) {
 			pr_warn("cache_ext: ran out of folios to sample\n");
@@ -493,11 +505,11 @@ int __bpf_cache_ext_list_sample(struct mem_cgroup *memcg, u64 list,
 			&list_ptr->head, struct cache_ext_list_node, node);
 		sample_folios_arr[i] = node;
 		sample_folios_size++;
-		// if (node->node.next == NULL || node->node.prev == NULL) {
-		// 	pr_warn("cache_ext: node->node.next or node->node.prev is NULL\n");
-		// }
+		node->isolated = true;
 		list_del_init(&node->node);
 	}
+
+	write_unlock(&registry->lock);
 
 	// 1. For every n elements, evict the one with the min score
 	ctx->nr_folios_to_evict = 0;
@@ -528,7 +540,9 @@ int __bpf_cache_ext_list_sample(struct mem_cgroup *memcg, u64 list,
 		ctx->nr_folios_to_evict++;
 	}
 
-	// 2. Put everything to the back of the list (lock still held from above).
+	// 2. Re-acquire the lock, put survivors back, and free any node a concurrent
+	// removal handed to us via ->dead (see __putback_list_nodes).
+	write_lock(&registry->lock);
 	__putback_list_nodes(list_ptr, sample_folios_arr, sample_folios_size);
 	write_unlock(&registry->lock);
 

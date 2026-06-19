@@ -42,6 +42,17 @@ struct cache_ext_list_node {
 	struct folio *folio;
 
 	struct list_head node;
+	/*
+	 * Ownership flags, all manipulated only under registry->lock.
+	 * isolated: a sampler has pulled this node off its list into a per-CPU
+	 *           array and is scoring it WITHOUT the lock held; concurrent
+	 *           list ops must not touch it.
+	 * dead:     the folio was removed from the page cache while the node was
+	 *           isolated; valid_folios_del() handed ownership to the sampler,
+	 *           which frees the node on putback.
+	 */
+	bool isolated;
+	bool dead;
 };
 
 /*

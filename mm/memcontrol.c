@@ -400,12 +400,20 @@ void valid_folios_del(struct folio *folio) {
 			// Change to dealloc in BPF.
 
 			cache_ext_ds_registry_write_lock(folio);
-			// Is it in a list currently? If so, remove it.
-			// if (!list_empty(&cur->cache_ext_node->node)) {
-			list_del(&cur->cache_ext_node->node);
-			//}
-			cache_ext_ds_registry_write_unlock(folio);
-			cache_ext_list_node_free(cur->cache_ext_node);
+			if (cur->cache_ext_node->isolated) {
+				// A sampler holds this node off-list and is scoring it
+				// without the lock. Don't touch its linkage or free it;
+				// hand ownership over via ->dead and let the sampler free
+				// it on putback. (Fixes the use-after-free where removal
+				// raced the sampler's lock-free scoring window.)
+				cur->cache_ext_node->dead = true;
+				cache_ext_ds_registry_write_unlock(folio);
+			} else {
+				// Is it in a list currently? If so, remove it.
+				list_del(&cur->cache_ext_node->node);
+				cache_ext_ds_registry_write_unlock(folio);
+				cache_ext_list_node_free(cur->cache_ext_node);
+			}
 
 			kfree(cur);
 			spin_unlock(bucket_lock);
